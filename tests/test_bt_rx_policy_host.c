@@ -22,8 +22,9 @@ int main(void) {
     /* 4. Proven IRQ-driven RX, idle screen OFF -> 30000ms (0.03 Hz) */
     assert(qcombt_rx_wait_timeout_ms(1, 1, 1, t0, 0ULL, 0ULL) == 30000U);
 
-    /* 5. Active traffic window (64ms after last received byte) -> 16ms tight guard */
-    assert(qcombt_rx_wait_timeout_ms(1, 1, 0, t0, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) == 16U);
+    /* 5. Active traffic window -> 4 ms tight guard (v2.1.8.0: was 16 ms, which the
+     *    default 15.625 ms tick rounded up to 31.25 ms = one extra BLE report period) */
+    assert(qcombt_rx_wait_timeout_ms(1, 1, 0, t0, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) == 4U);
     /* Active window expires -> returns to normal 1000ms / 30000ms */
     assert(qcombt_rx_wait_timeout_ms(1, 1, 0, t0 + QCOMBT_ACTIVE_WINDOW_100NS, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) == 1000U);
     assert(qcombt_rx_wait_timeout_ms(1, 1, 1, t0 + QCOMBT_ACTIVE_WINDOW_100NS, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) == 30000U);
@@ -59,6 +60,39 @@ int main(void) {
     assert(qcombt_rx_irq_clear_mask(0x0F00003FU) == 0x0F00003FU);
     assert(qcombt_rx_irq_clear_mask(0xF0FFFFC0U) == 0U);
     assert(qcombt_rx_irq_clear_mask(0U) == 0U);
+
+    /* 10. Kernel timer granularity regression (v2.1.8.0) -- the measured root cause of
+     *     BLE mouse 30.7-32.6 ms ACL gaps under BT PAN + heavy load. A relative wait is
+     *     rounded UP to whole ticks, so at the default 15.625 ms tick the old 16 ms guard
+     *     actually slept 31.25 ms (~2x a 15.7 ms report period) and the "2 ms" fallback
+     *     slept 15.625 ms. */
+    assert(qcombt_effective_wait_100ns(16U, QCOMBT_DEFAULT_TICK_100NS) == 312500ULL); /* 31.25 ms */
+    assert(qcombt_effective_wait_100ns(2U,  QCOMBT_DEFAULT_TICK_100NS) == 156250ULL); /* 15.625 ms */
+    /* Both must therefore request high resolution. */
+    assert(qcombt_wait_needs_hires(2U) == 1);
+    assert(qcombt_wait_needs_hires(4U) == 1);
+    assert(qcombt_wait_needs_hires(16U) == 1);
+    /* Long idle waits must NOT keep the raised resolution (power). */
+    assert(qcombt_wait_needs_hires(500U) == 0);
+    assert(qcombt_wait_needs_hires(1000U) == 0);
+    assert(qcombt_wait_needs_hires(30000U) == 0);
+    assert(qcombt_wait_needs_hires(0U) == 0);
+    /* With the requested 0.5 ms resolution the new 4 ms guard is honoured closely and
+     * stays well below one BLE HID report period, unlike the old effective 31.25 ms. */
+    uint64_t eff4 = qcombt_effective_wait_100ns(4U, QCOMBT_TIMER_RES_HIREQ_100NS);
+    assert(eff4 == 40000ULL);                                  /* exactly 4 ms */
+    assert(eff4 < 157000ULL);                                  /* < ~15.7 ms report period */
+    assert(qcombt_effective_wait_100ns(2U, QCOMBT_TIMER_RES_HIREQ_100NS) == 20000ULL);
+    /* Same requested value, different tick -> different real latency (the bug). */
+    assert(qcombt_effective_wait_100ns(16U, QCOMBT_DEFAULT_TICK_100NS)
+           != qcombt_effective_wait_100ns(16U, QCOMBT_TIMER_RES_HIREQ_100NS));
+    /* Zero tick must not divide by zero. */
+    assert(qcombt_effective_wait_100ns(4U, 0ULL) == 40000ULL);
+    /* Every timeout the policy can return is classified consistently. */
+    assert(qcombt_wait_needs_hires(qcombt_rx_wait_timeout_ms(0, 0, 0, t0, 0ULL, 0ULL)) == 1);
+    assert(qcombt_wait_needs_hires(qcombt_rx_wait_timeout_ms(1, 1, 0, t0, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL)) == 1);
+    assert(qcombt_wait_needs_hires(qcombt_rx_wait_timeout_ms(1, 1, 0, t0, 0ULL, 0ULL)) == 0);
+    assert(qcombt_wait_needs_hires(qcombt_rx_wait_timeout_ms(1, 1, 1, t0, 0ULL, 0ULL)) == 0);
 
     printf("PASS: test_bt_rx_policy_host (all assertions passed)\n");
     return 0;

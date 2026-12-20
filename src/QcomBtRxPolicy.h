@@ -26,7 +26,11 @@ extern "C" {
  * - Disconnected IRQ: 2 ms tight polling fallback.
  * - Missed-IRQ fast recovery window (64 ms after fallback caught unread FIFO bytes): 2 ms,
  *   automatically restoring normal IRQ-driven waits once the window expires.
- * - Active traffic window (64 ms after last received byte): 16 ms tight safety guard.
+ * - Active traffic window (2000 ms after last received byte): 4 ms tight safety guard.
+ *   Was 16 ms, which the default 15.625 ms kernel tick rounded up to 31.25 ms and
+ *   therefore cost a whole extra BLE HID report period on every late RX IRQ.
+ *   4 ms is only meaningful together with qcombt_wait_needs_hires() raising the
+ *   timer resolution; it stays well under one ~15.7 ms report period.
  * - Initial pre-first-IRQ window: 500 ms.
  * - Screen-off idle: 30000 ms (0.03 Hz).
  * - Screen-on idle: 1000 ms (strictly < Windows 2-4s HCI command timeout). */
@@ -45,7 +49,7 @@ static inline uint32_t qcombt_rx_wait_timeout_ms(
         return 2U;
     }
     if (now_100ns < active_until_100ns) {
-        return 16U;
+        return 4U;
     }
     if (!seen_irq) {
         return 500U;
@@ -65,6 +69,46 @@ static inline int qcombt_should_resync_h4(
         return 0;
     }
     return (now_100ns - last_byte_100ns) >= QCOMBT_H4_RESYNC_IDLE_100NS ? 1 : 0;
+}
+
+/* ---- Kernel timer granularity compensation (v2.1.8.0) ----
+ *
+ * A relative KeWaitForMultipleObjects timeout is rounded UP to a whole number of
+ * kernel timer ticks. With the default ~15.625 ms (64 Hz) tick that means:
+ *   request  2 ms -> 1 tick  = 15.625 ms  (the "tight" fallback was never tight)
+ *   request 16 ms -> 2 ticks = 31.250 ms  (~2x a 15.7 ms BLE HID report period)
+ * So every missed/delayed UART14 RX IRQ cost a full extra report period, which is
+ * exactly the 30.7-32.6 ms ACL gap bursts measured on a BLE mouse while a BT PAN
+ * link and heavy system load made IRQ delivery late.
+ *
+ * Fix: while a short watchdog wait is in effect, raise the system timer resolution
+ * so the requested timeout is actually honoured, and restore it once we go back to
+ * long idle waits (no permanent power cost).
+ */
+#define QCOMBT_TIMER_RES_HIREQ_100NS   5000ULL   /* 0.5 ms requested resolution */
+#define QCOMBT_DEFAULT_TICK_100NS      156250ULL /* 15.625 ms default tick */
+/* Waits at or below this need high resolution to be meaningful. */
+#define QCOMBT_SHORT_WAIT_MAX_MS       16U
+
+/* 1 when the caller must hold high timer resolution for this wait. */
+static inline int qcombt_wait_needs_hires(uint32_t wait_ms)
+{
+    return (wait_ms != 0U && wait_ms <= QCOMBT_SHORT_WAIT_MAX_MS) ? 1 : 0;
+}
+
+/* Effective wake-up latency of a relative wait under a given tick, in 100 ns units.
+ * Used by tests/diagnostics to show why 16 ms became ~31 ms at the default tick. */
+static inline uint64_t qcombt_effective_wait_100ns(uint32_t wait_ms, uint64_t tick_100ns)
+{
+    if (tick_100ns == 0ULL) {
+        return (uint64_t)wait_ms * 10000ULL;
+    }
+    uint64_t want = (uint64_t)wait_ms * 10000ULL;
+    uint64_t ticks = (want + tick_100ns - 1ULL) / tick_100ns; /* ceil */
+    if (ticks == 0ULL) {
+        ticks = 1ULL;
+    }
+    return ticks * tick_100ns;
 }
 
 static inline uint32_t qcombt_tx_watermark_words(uint32_t tx_depth)

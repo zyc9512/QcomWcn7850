@@ -360,6 +360,7 @@ __declspec(dllimport) VOID     KeInitializeDpc(PKDPC Dpc, PKDEFERRED_ROUTINE Def
 __declspec(dllimport) BOOLEAN  KeInsertQueueDpc(PKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2);
 __declspec(dllimport) VOID     KeFlushQueuedDpcs(VOID);
 __declspec(dllimport) NTSTATUS KeDelayExecutionThread(CHAR WaitMode, BOOLEAN Alertable, PLARGE_INTEGER Interval);
+__declspec(dllimport) ULONG    ExSetTimerResolution(ULONG DesiredTime, BOOLEAN SetResolution);
 __declspec(dllimport) VOID     KeStallExecutionProcessor(ULONG MicroSeconds);
 __declspec(dllimport) VOID     KeInitializeSpinLock(KSPIN_LOCK *SpinLock);
 __declspec(dllimport) KIRQL    KeAcquireSpinLockRaiseToDpc(KSPIN_LOCK *SpinLock);
@@ -764,6 +765,7 @@ typedef struct _QCOMBT7850_EXT {
     volatile LONG     PendingWakeAck;
     volatile LONG     ResetRxParser;
     volatile LONG     DisplayOff;
+    volatile LONG     HiResTimerHeld;   /* 1 while this driver holds a raised timer resolution */
     PVOID             DispPowerReg;
     PVOID             TxThreadObj;
     PVOID             RxThreadObj;
@@ -2254,6 +2256,21 @@ static VOID QcomBtRxThread(PVOID ctx) {
                     now100,
                     activeUntil100ns,
                     fastUntil100ns);
+                /* A relative wait is rounded UP to whole kernel timer ticks. At the
+                 * default 15.625 ms tick a 16 ms guard became 31.25 ms (2 ticks) and the
+                 * 2 ms fallback became 15.625 ms, so each late UART14 RX IRQ cost a whole
+                 * extra BLE HID report period (~15.7 ms) -> the measured 30.7-32.6 ms ACL
+                 * gaps under BT PAN + heavy load. Hold a 0.5 ms resolution only while a
+                 * short watchdog wait is in effect; release it for long idle waits. */
+                if (qcombt_wait_needs_hires(waitMs)) {
+                    if (__atomic_exchange_n(&ext->HiResTimerHeld, 1, __ATOMIC_ACQ_REL) == 0) {
+                        (void)ExSetTimerResolution((ULONG)QCOMBT_TIMER_RES_HIREQ_100NS, TRUE);
+                    }
+                } else {
+                    if (__atomic_exchange_n(&ext->HiResTimerHeld, 0, __ATOMIC_ACQ_REL) != 0) {
+                        (void)ExSetTimerResolution((ULONG)QCOMBT_TIMER_RES_HIREQ_100NS, FALSE);
+                    }
+                }
                 LARGE_INTEGER to;
                 to.QuadPart = -(LONGLONG)waitMs * 10000LL;
                 NTSTATUS wst = KeWaitForMultipleObjects(2U, objs, 1U /* WaitAny */, Executive, KernelMode, FALSE, &to, NULL);
@@ -2314,6 +2331,10 @@ static VOID QcomBtRxThread(PVOID ctx) {
         Wr32(se, SE_IRQ_EN, 0U);
         Wr32(se, SE_GENI_M_IRQ_EN, 0U);
         Wr32(se, SE_GENI_S_IRQ_EN, 0U);
+    }
+    /* Never leave the raised system timer resolution behind on thread exit. */
+    if (__atomic_exchange_n(&ext->HiResTimerHeld, 0, __ATOMIC_ACQ_REL) != 0) {
+        (void)ExSetTimerResolution((ULONG)QCOMBT_TIMER_RES_HIREQ_100NS, FALSE);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -2859,7 +2880,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     KeInitializeEvent(&g_LogMutex, SynchronizationEvent, TRUE);
     LogLock();
-    LogStr("=== QcomBt7850.sys v2.1.6.0 (ARM64 WDM BTHX LowerFilter, Staged-FIFO IRQ TX+RX, Non-Sticky Recovery) DriverEntry ===\r\n");
+    LogStr("=== QcomBt7850.sys v2.1.8.0 (ARM64 WDM BTHX LowerFilter, Staged-FIFO IRQ TX+RX, Hi-Res RX Watchdog) DriverEntry ===\r\n");
     FlushLogFile();
     LogUnlock();
 
