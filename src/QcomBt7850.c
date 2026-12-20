@@ -766,6 +766,10 @@ typedef struct _QCOMBT7850_EXT {
     volatile LONG     ResetRxParser;
     volatile LONG     DisplayOff;
     volatile LONG     HiResTimerHeld;   /* 1 while this driver holds a raised timer resolution */
+    volatile ULONG    HiResGranted100ns;/* resolution the kernel actually granted (may be clamped) */
+    volatile ULONG    HiResRequestCount;
+    volatile ULONG    HiResClampCount;  /* granted > requested -> platform clamped us */
+    volatile ULONG    BusyPollHitCount; /* FIFO data found by the timer-independent busy poll */
     PVOID             DispPowerReg;
     PVOID             TxThreadObj;
     PVOID             RxThreadObj;
@@ -2259,20 +2263,71 @@ static VOID QcomBtRxThread(PVOID ctx) {
                 /* A relative wait is rounded UP to whole kernel timer ticks. At the
                  * default 15.625 ms tick a 16 ms guard became 31.25 ms (2 ticks) and the
                  * 2 ms fallback became 15.625 ms, so each late UART14 RX IRQ cost a whole
-                 * extra BLE HID report period (~15.7 ms) -> the measured 30.7-32.6 ms ACL
-                 * gaps under BT PAN + heavy load. Hold a 0.5 ms resolution only while a
-                 * short watchdog wait is in effect; release it for long idle waits. */
+                 * extra BLE HID report period. Hold a 0.5 ms resolution only while a
+                 * short watchdog wait is in effect; release it for long idle waits.
+                 * Record the resolution the kernel ACTUALLY granted: ExSetTimerResolution
+                 * clamps to the supported minimum and returns the effective value, so a
+                 * silent clamp would otherwise look like a working fix. */
                 if (qcombt_wait_needs_hires(waitMs)) {
                     if (__atomic_exchange_n(&ext->HiResTimerHeld, 1, __ATOMIC_ACQ_REL) == 0) {
-                        (void)ExSetTimerResolution((ULONG)QCOMBT_TIMER_RES_HIREQ_100NS, TRUE);
+                        ULONG granted = ExSetTimerResolution((ULONG)QCOMBT_TIMER_RES_HIREQ_100NS, TRUE);
+                        __atomic_store_n(&ext->HiResGranted100ns, granted, __ATOMIC_RELEASE);
+                        __atomic_fetch_add(&ext->HiResRequestCount, 1U, __ATOMIC_RELAXED);
+                        if (granted > (ULONG)QCOMBT_TIMER_RES_HIREQ_100NS) {
+                            __atomic_fetch_add(&ext->HiResClampCount, 1U, __ATOMIC_RELAXED);
+                        }
+                        LogLock();
+                        LogStr("  [TIMER] hires ON requested_100ns=");
+                        LogU32((uint32_t)QCOMBT_TIMER_RES_HIREQ_100NS);
+                        LogStr(" granted_100ns="); LogU32(granted);
+                        LogStr(" wait_ms="); LogU32(waitMs);
+                        LogStr("\r\n");
+                        FlushLogFile();
+                        LogUnlock();
                     }
                 } else {
                     if (__atomic_exchange_n(&ext->HiResTimerHeld, 0, __ATOMIC_ACQ_REL) != 0) {
-                        (void)ExSetTimerResolution((ULONG)QCOMBT_TIMER_RES_HIREQ_100NS, FALSE);
+                        ULONG restored = ExSetTimerResolution((ULONG)QCOMBT_TIMER_RES_HIREQ_100NS, FALSE);
+                        __atomic_store_n(&ext->HiResGranted100ns, restored, __ATOMIC_RELEASE);
+                        LogLock();
+                        LogStr("  [TIMER] hires OFF restored_100ns="); LogU32(restored);
+                        LogStr(" clamped="); LogU32(__atomic_load_n(&ext->HiResClampCount, __ATOMIC_RELAXED));
+                        LogStr(" reqs="); LogU32(__atomic_load_n(&ext->HiResRequestCount, __ATOMIC_RELAXED));
+                        LogStr("\r\n");
+                        FlushLogFile();
+                        LogUnlock();
                     }
                 }
                 LARGE_INTEGER to;
                 to.QuadPart = -(LONGLONG)waitMs * 10000LL;
+                /* Timer-independent latency guard: repro2 still hit a 31.25 ms (2-tick)
+                 * ceiling WITH v2.1.8.0 installed, so the resolution request alone is not
+                 * enough (platform clamp / RT pre-emption). While traffic is active, poll
+                 * the FIFO in bounded 50 us busy slices first -- KeStallExecutionProcessor
+                 * is not quantised to the timer tick, so a late IRQ is recovered in ~50 us
+                 * instead of a whole tick. Bounded to <=2 ms and only inside the active or
+                 * fast-recovery window; long idle waits still sleep normally. */
+                BOOLEAN gotData = FALSE;
+                if (qcombt_should_busy_poll(1, QcomBtNow100ns(), activeUntil100ns, fastUntil100ns)) {
+                    LARGE_INTEGER zeroTo;
+                    zeroTo.QuadPart = 0;   /* poll-only, never blocks */
+                    for (uint32_t s = 0; s < QCOMBT_BUSY_POLL_MAX_SLICES; ++s) {
+                        if (ext->Stopping) break;
+                        if ((Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
+                            gotData = TRUE;
+                            __atomic_fetch_add(&ext->BusyPollHitCount, 1U, __ATOMIC_RELAXED);
+                            break;
+                        }
+                        /* Event already signalled (IRQ/DPC or stop)? Stop spinning. */
+                        if (KeWaitForSingleObject(&ext->RxEvent, Executive, KernelMode, FALSE, &zeroTo) == STATUS_SUCCESS) {
+                            break;
+                        }
+                        KeStallExecutionProcessor(QCOMBT_BUSY_POLL_SLICE_US);
+                    }
+                }
+                if (gotData) {
+                    continue;   /* drain immediately via the normal FIFO path below */
+                }
                 NTSTATUS wst = KeWaitForMultipleObjects(2U, objs, 1U /* WaitAny */, Executive, KernelMode, FALSE, &to, NULL);
                 if (wst == STATUS_TIMEOUT) {
                     uint64_t wake100 = QcomBtNow100ns();
@@ -2880,7 +2935,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     KeInitializeEvent(&g_LogMutex, SynchronizationEvent, TRUE);
     LogLock();
-    LogStr("=== QcomBt7850.sys v2.1.8.0 (ARM64 WDM BTHX LowerFilter, Staged-FIFO IRQ TX+RX, Hi-Res RX Watchdog) DriverEntry ===\r\n");
+    LogStr("=== QcomBt7850.sys v2.1.9.0 (ARM64 WDM BTHX LowerFilter, Staged-FIFO IRQ TX+RX, Hi-Res RX Watchdog) DriverEntry ===\r\n");
     FlushLogFile();
     LogUnlock();
 

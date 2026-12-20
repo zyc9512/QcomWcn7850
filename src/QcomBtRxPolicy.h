@@ -26,11 +26,13 @@ extern "C" {
  * - Disconnected IRQ: 2 ms tight polling fallback.
  * - Missed-IRQ fast recovery window (64 ms after fallback caught unread FIFO bytes): 2 ms,
  *   automatically restoring normal IRQ-driven waits once the window expires.
- * - Active traffic window (2000 ms after last received byte): 4 ms tight safety guard.
+ * - Active traffic window (2000 ms after last received byte): 2 ms tight safety guard.
  *   Was 16 ms, which the default 15.625 ms kernel tick rounded up to 31.25 ms and
  *   therefore cost a whole extra BLE HID report period on every late RX IRQ.
- *   4 ms is only meaningful together with qcombt_wait_needs_hires() raising the
- *   timer resolution; it stays well under one ~15.7 ms report period.
+ *   repro2 measured the same 31.25 ms ceiling again on v2.1.7.0 with the mouse
+ *   running at ~133 Hz (7.5 ms period), so the guard must stay well under 7.5 ms,
+ *   not just under 15.7 ms. 2 ms matches the missed-IRQ fast-recovery wait and is
+ *   only meaningful together with qcombt_wait_needs_hires() raising the resolution.
  * - Initial pre-first-IRQ window: 500 ms.
  * - Screen-off idle: 30000 ms (0.03 Hz).
  * - Screen-on idle: 1000 ms (strictly < Windows 2-4s HCI command timeout). */
@@ -49,7 +51,7 @@ static inline uint32_t qcombt_rx_wait_timeout_ms(
         return 2U;
     }
     if (now_100ns < active_until_100ns) {
-        return 4U;
+        return 2U;
     }
     if (!seen_irq) {
         return 500U;
@@ -109,6 +111,45 @@ static inline uint64_t qcombt_effective_wait_100ns(uint32_t wait_ms, uint64_t ti
         ticks = 1ULL;
     }
     return ticks * tick_100ns;
+}
+
+/* ---- Timer-independent busy-poll guard (v2.1.9.0) ----
+ *
+ * repro2 was captured with v2.1.8.0 ALREADY INSTALLED and still showed a 31.25 ms
+ * ceiling (= exactly 2 default ticks) on sustained-motion WM_INPUT gaps. So raising
+ * the timer resolution alone is not sufficient: ExSetTimerResolution may be clamped
+ * by the platform, and a pre-empted RT thread can still overshoot a tick boundary.
+ *
+ * Therefore, while traffic is active, do not rely on the wait timeout at all for
+ * latency: spin-poll the RX FIFO in small microsecond slices. KeStallExecutionProcessor
+ * is a busy wait and is NOT quantised to the kernel timer tick, so the recovery latency
+ * becomes the poll slice instead of a whole tick.
+ *
+ * Bounded on purpose: only inside the active window, only in short slices, and the
+ * caller yields between slices so this never becomes a CPU hog.
+ */
+#define QCOMBT_BUSY_POLL_SLICE_US      50U     /* 50 us per KeStallExecutionProcessor slice */
+#define QCOMBT_BUSY_POLL_MAX_SLICES    40U     /* <= 2 ms of busy polling per pass */
+
+/* 1 when the caller should busy-poll the FIFO instead of trusting a timed wait. */
+static inline int qcombt_should_busy_poll(int irq_connected,
+                                          uint64_t now_100ns,
+                                          uint64_t active_until_100ns,
+                                          uint64_t fast_until_100ns)
+{
+    if (!irq_connected) {
+        return 0;   /* no IRQ: existing 2 ms polling path already handles it */
+    }
+    if (now_100ns < fast_until_100ns) {
+        return 1;   /* recovering from a missed IRQ: latency matters most */
+    }
+    return (now_100ns < active_until_100ns) ? 1 : 0;
+}
+
+/* Total busy-poll budget per pass, in microseconds (bounded, for tests/diagnostics). */
+static inline uint32_t qcombt_busy_poll_budget_us(void)
+{
+    return QCOMBT_BUSY_POLL_SLICE_US * QCOMBT_BUSY_POLL_MAX_SLICES;
 }
 
 static inline uint32_t qcombt_tx_watermark_words(uint32_t tx_depth)

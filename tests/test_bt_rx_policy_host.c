@@ -22,9 +22,10 @@ int main(void) {
     /* 4. Proven IRQ-driven RX, idle screen OFF -> 30000ms (0.03 Hz) */
     assert(qcombt_rx_wait_timeout_ms(1, 1, 1, t0, 0ULL, 0ULL) == 30000U);
 
-    /* 5. Active traffic window -> 4 ms tight guard (v2.1.8.0: was 16 ms, which the
-     *    default 15.625 ms tick rounded up to 31.25 ms = one extra BLE report period) */
-    assert(qcombt_rx_wait_timeout_ms(1, 1, 0, t0, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) == 4U);
+    /* 5. Active traffic window -> 2 ms tight guard (v2.1.9.0). Was 16 ms, which the
+     *    default 15.625 ms tick rounded up to 31.25 ms; repro2 measured that same
+     *    31.25 ms ceiling again at ~133 Hz (7.5 ms period) = 4.17 report periods. */
+    assert(qcombt_rx_wait_timeout_ms(1, 1, 0, t0, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) == 2U);
     /* Active window expires -> returns to normal 1000ms / 30000ms */
     assert(qcombt_rx_wait_timeout_ms(1, 1, 0, t0 + QCOMBT_ACTIVE_WINDOW_100NS, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) == 1000U);
     assert(qcombt_rx_wait_timeout_ms(1, 1, 1, t0 + QCOMBT_ACTIVE_WINDOW_100NS, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) == 30000U);
@@ -79,9 +80,15 @@ int main(void) {
     assert(qcombt_wait_needs_hires(0U) == 0);
     /* With the requested 0.5 ms resolution the new 4 ms guard is honoured closely and
      * stays well below one BLE HID report period, unlike the old effective 31.25 ms. */
-    uint64_t eff4 = qcombt_effective_wait_100ns(4U, QCOMBT_TIMER_RES_HIREQ_100NS);
-    assert(eff4 == 40000ULL);                                  /* exactly 4 ms */
-    assert(eff4 < 157000ULL);                                  /* < ~15.7 ms report period */
+    uint64_t eff2 = qcombt_effective_wait_100ns(2U, QCOMBT_TIMER_RES_HIREQ_100NS);
+    assert(eff2 == 20000ULL);                                  /* exactly 2 ms */
+    assert(eff2 < 75000ULL);                                   /* < 7.5 ms (133 Hz, repro2) */
+    assert(eff2 < 157000ULL);                                  /* < 15.7 ms (66 Hz, round 1) */
+    /* The active guard must stay under the FASTEST observed report period, and the
+     * old effective 31.25 ms must be strictly worse than both (the measured bug). */
+    uint64_t guard = (uint64_t)qcombt_rx_wait_timeout_ms(1, 1, 0, t0, t0 + QCOMBT_ACTIVE_WINDOW_100NS, 0ULL) * 10000ULL;
+    assert(guard < 75000ULL);
+    assert(qcombt_effective_wait_100ns(16U, QCOMBT_DEFAULT_TICK_100NS) > guard * 10ULL);
     assert(qcombt_effective_wait_100ns(2U, QCOMBT_TIMER_RES_HIREQ_100NS) == 20000ULL);
     /* Same requested value, different tick -> different real latency (the bug). */
     assert(qcombt_effective_wait_100ns(16U, QCOMBT_DEFAULT_TICK_100NS)
