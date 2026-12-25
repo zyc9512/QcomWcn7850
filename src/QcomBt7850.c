@@ -398,6 +398,9 @@ __declspec(dllimport) NTSTATUS ZwReadFile(HANDLE FileHandle, HANDLE Event, PVOID
 __declspec(dllimport) NTSTATUS ZwWriteFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRoutine, PVOID ApcContext, PIO_STATUS_BLOCK IoStatusBlock, const void *Buffer, ULONG Length, PLARGE_INTEGER ByteOffset, ULONG *Key);
 __declspec(dllimport) NTSTATUS ZwClose(HANDLE Handle);
 __declspec(dllimport) VOID     RtlInitUnicodeString(PUNICODE_STRING Dest, PCWSTR Source);
+/* Registry tuning (v2.1.10.0): let users disable/limit the RX watchdog cost without a rebuild. */
+__declspec(dllimport) NTSTATUS ZwOpenKey(HANDLE *KeyHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes);
+__declspec(dllimport) NTSTATUS ZwQueryValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG KeyValueInformationClass, PVOID KeyValueInformation, ULONG Length, PULONG ResultLength);
 
 /* Inline WDM helpers */
 static inline PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP Irp) {
@@ -770,6 +773,9 @@ typedef struct _QCOMBT7850_EXT {
     volatile ULONG    HiResRequestCount;
     volatile ULONG    HiResClampCount;  /* granted > requested -> platform clamped us */
     volatile ULONG    BusyPollHitCount; /* FIFO data found by the timer-independent busy poll */
+    volatile ULONG    SpinThrottleCount;/* passes that wanted to spin but the duty cap said no */
+    volatile ULONG    SpinTotalUs;      /* cumulative busy-poll microseconds (saturating) */
+    QCOMBT_RX_TUNING  Tuning;           /* registry-tunable RX policy (read once at AddDevice) */
     PVOID             DispPowerReg;
     PVOID             TxThreadObj;
     PVOID             RxThreadObj;
@@ -2194,6 +2200,86 @@ static NTSTATUS QcomBtDispPowerCb(const BT_GUID *SettingGuid, PVOID Value, ULONG
     return STATUS_SUCCESS;
 }
 
+/* ============================================================================
+ * RX policy tuning from the registry (v2.1.10.0)
+ *
+ * Read once per device start from the driver's service Parameters key:
+ *   HKLM\SYSTEM\CurrentControlSet\Services\QcomBt7850\Parameters
+ *     ActiveWindowMs  REG_DWORD  0..2000  (0 = no active-window guard at all)
+ *     GuardMs         REG_DWORD  1..16    (active-window timeout fallback)
+ *     HiresEnable     REG_DWORD  0/1      (0 = never raise the timer resolution)
+ *     BusyPollEnable  REG_DWORD  0/1      (0 = never busy-poll the FIFO)
+ *     SpinBudgetUs    REG_DWORD  0..20000 (busy-poll us per 100 ms; 0 = no spin)
+ * Absent/invalid values keep the safe defaults, so an unconfigured machine behaves
+ * exactly like the shipped policy. No registry access happens on the RX hot path.
+ * ============================================================================ */
+#define QCOMBT_KEY_READ            0x00020019U /* STANDARD_RIGHTS_READ|KEY_QUERY_VALUE|KEY_ENUMERATE|KEY_NOTIFY */
+#define QCOMBT_KV_CLASS_PARTIAL    2U   /* KeyValuePartialInformation */
+
+typedef struct _QCOMBT_KEY_VALUE_PARTIAL {
+    ULONG TitleIndex;
+    ULONG Type;
+    ULONG DataLength;
+    UCHAR Data[1];
+} QCOMBT_KEY_VALUE_PARTIAL;
+
+static VOID QcomBtLoadTuning(PQCOMBT7850_EXT ext) {
+    static const WCHAR kParamsPath[] =
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomBt7850\\Parameters";
+    QCOMBT_RX_TUNING t;
+    qcombt_tuning_defaults(&t);
+
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hKey = NULL;
+    RtlInitUnicodeString(&us, kParamsPath);
+    MemZero(&oa, sizeof(oa));
+    oa.Length = sizeof(oa);
+    oa.ObjectName = &us;
+    oa.Attributes = OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE;
+
+    if (NT_SUCCESS(ZwOpenKey(&hKey, QCOMBT_KEY_READ, &oa)) && hKey) {
+        struct { const WCHAR *name; uint32_t *dst; } vals[] = {
+            { L"ActiveWindowMs", &t.active_window_ms },
+            { L"GuardMs",        &t.guard_ms },
+            { L"HiresEnable",    &t.hires_enable },
+            { L"BusyPollEnable", &t.busy_poll_enable },
+            { L"SpinBudgetUs",   &t.spin_budget_us },
+        };
+        for (uint32_t i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i) {
+            UCHAR buf[sizeof(QCOMBT_KEY_VALUE_PARTIAL) + sizeof(ULONG) + 8U];
+            UNICODE_STRING vn;
+            ULONG got = 0;
+            RtlInitUnicodeString(&vn, vals[i].name);
+            MemZero(buf, sizeof(buf));
+            if (!NT_SUCCESS(ZwQueryValueKey(hKey, &vn, QCOMBT_KV_CLASS_PARTIAL,
+                                            buf, sizeof(buf), &got))) {
+                continue;
+            }
+            QCOMBT_KEY_VALUE_PARTIAL *kv = (QCOMBT_KEY_VALUE_PARTIAL *)buf;
+            if (kv->Type != 4U /* REG_DWORD */ || kv->DataLength < sizeof(ULONG)) {
+                continue;
+            }
+            ULONG v;
+            MemCopy(&v, kv->Data, sizeof(v));
+            *vals[i].dst = (uint32_t)v;
+        }
+        (void)ZwClose(hKey);
+    }
+    qcombt_tuning_clamp(&t);
+    ext->Tuning = t;
+
+    LogLock();
+    LogStr("  [TUNE] active_ms="); LogU32(t.active_window_ms);
+    LogStr(" guard_ms="); LogU32(t.guard_ms);
+    LogStr(" hires="); LogU32(t.hires_enable);
+    LogStr(" spin="); LogU32(t.busy_poll_enable);
+    LogStr(" budget_us="); LogU32(t.spin_budget_us);
+    LogStr(" max_duty_pct="); LogU32(qcombt_spin_duty_percent(t.spin_budget_us));
+    LogStr("\r\n");
+    LogUnlock();
+}
+
 static VOID QcomBtRxThread(PVOID ctx) {
     PQCOMBT7850_EXT ext = (PQCOMBT7850_EXT)ctx;
     volatile uint8_t *se = ext->Se;
@@ -2201,6 +2287,10 @@ static VOID QcomBtRxThread(PVOID ctx) {
     uint64_t lastByte100ns = 0ULL;
     uint64_t activeUntil100ns = 0ULL;
     uint64_t fastUntil100ns = 0ULL;
+    uint64_t spinWinStart100ns = 0ULL;   /* start of the current 100 ms spin-accounting window */
+    uint32_t spinSpentUs = 0U;           /* busy-poll microseconds already used in that window */
+    uint64_t hiresIdleSince100ns = 0ULL; /* hysteresis: when the hires need last went away */
+    const QCOMBT_RX_TUNING tune = ext->Tuning;
     (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
 
     /* Ensure GENI S_IRQ (RX) is armed when IRQ connected; SE_IRQ_EN already routes M+S to GIC */
@@ -2253,22 +2343,24 @@ static VOID QcomBtRxThread(PVOID ctx) {
                 }
                 PVOID objs[2] = { &ext->StopEvent, &ext->RxEvent };
                 uint64_t now100 = QcomBtNow100ns();
-                uint32_t waitMs = qcombt_rx_wait_timeout_ms(
+                uint32_t waitMs = qcombt_rx_wait_timeout_ms_tuned(
                     1,
                     __atomic_load_n(&ext->IrqCount, __ATOMIC_ACQUIRE) != 0U ? 1 : 0,
                     __atomic_load_n(&ext->DisplayOff, __ATOMIC_ACQUIRE) ? 1 : 0,
                     now100,
                     activeUntil100ns,
-                    fastUntil100ns);
-                /* A relative wait is rounded UP to whole kernel timer ticks. At the
-                 * default 15.625 ms tick a 16 ms guard became 31.25 ms (2 ticks) and the
-                 * 2 ms fallback became 15.625 ms, so each late UART14 RX IRQ cost a whole
-                 * extra BLE HID report period. Hold a 0.5 ms resolution only while a
-                 * short watchdog wait is in effect; release it for long idle waits.
-                 * Record the resolution the kernel ACTUALLY granted: ExSetTimerResolution
-                 * clamps to the supported minimum and returns the effective value, so a
-                 * silent clamp would otherwise look like a working fix. */
-                if (qcombt_wait_needs_hires(waitMs)) {
+                    fastUntil100ns,
+                    &tune);
+                /* A relative wait is rounded UP to whole kernel timer ticks, so a short
+                 * watchdog wait needs a raised resolution to mean anything (v2.1.8.0).
+                 * v2.1.10.0 adds HYSTERESIS: acquire at once, release only after the need
+                 * has been gone for 250 ms. Without it a moving mouse produced a storm of
+                 * hires ON/OFF pairs, each of which also flushed the log synchronously.
+                 * Record what the kernel ACTUALLY granted (it may clamp us). */
+                int wantHires = qcombt_hires_hold_decision_tuned(
+                    __atomic_load_n(&ext->HiResTimerHeld, __ATOMIC_ACQUIRE) ? 1 : 0,
+                    qcombt_wait_needs_hires(waitMs), now100, &hiresIdleSince100ns, &tune);
+                if (wantHires) {
                     if (__atomic_exchange_n(&ext->HiResTimerHeld, 1, __ATOMIC_ACQ_REL) == 0) {
                         ULONG granted = ExSetTimerResolution((ULONG)QCOMBT_TIMER_RES_HIREQ_100NS, TRUE);
                         __atomic_store_n(&ext->HiResGranted100ns, granted, __ATOMIC_RELEASE);
@@ -2282,7 +2374,6 @@ static VOID QcomBtRxThread(PVOID ctx) {
                         LogStr(" granted_100ns="); LogU32(granted);
                         LogStr(" wait_ms="); LogU32(waitMs);
                         LogStr("\r\n");
-                        FlushLogFile();
                         LogUnlock();
                     }
                 } else {
@@ -2293,36 +2384,57 @@ static VOID QcomBtRxThread(PVOID ctx) {
                         LogStr("  [TIMER] hires OFF restored_100ns="); LogU32(restored);
                         LogStr(" clamped="); LogU32(__atomic_load_n(&ext->HiResClampCount, __ATOMIC_RELAXED));
                         LogStr(" reqs="); LogU32(__atomic_load_n(&ext->HiResRequestCount, __ATOMIC_RELAXED));
+                        LogStr(" spin_us="); LogU32(__atomic_load_n(&ext->SpinTotalUs, __ATOMIC_RELAXED));
+                        LogStr(" throttled="); LogU32(__atomic_load_n(&ext->SpinThrottleCount, __ATOMIC_RELAXED));
                         LogStr("\r\n");
-                        FlushLogFile();
                         LogUnlock();
                     }
                 }
                 LARGE_INTEGER to;
                 to.QuadPart = -(LONGLONG)waitMs * 10000LL;
-                /* Timer-independent latency guard: repro2 still hit a 31.25 ms (2-tick)
-                 * ceiling WITH v2.1.8.0 installed, so the resolution request alone is not
-                 * enough (platform clamp / RT pre-emption). While traffic is active, poll
-                 * the FIFO in bounded 50 us busy slices first -- KeStallExecutionProcessor
-                 * is not quantised to the timer tick, so a late IRQ is recovered in ~50 us
-                 * instead of a whole tick. Bounded to <=2 ms and only inside the active or
-                 * fast-recovery window; long idle waits still sleep normally. */
+                /* Evidence-gated, duty-capped latency guard (v2.1.10.0).
+                 * v2.1.9.0 spun on *any* active traffic, which a connected BLE mouse
+                 * generates forever -> ~50% of one core. Now we spin ONLY inside the
+                 * fast-recovery window, i.e. only after a timeout actually found unread
+                 * FIFO bytes and proved IRQ delivery is unreliable right now. Healthy IRQ
+                 * delivery never spins; the hires-guarded short timeout covers latency.
+                 * Even in a genuine IRQ-loss storm the spin is capped to spin_budget_us
+                 * per 100 ms (default 2000 us = 2% of one core). */
                 BOOLEAN gotData = FALSE;
-                if (qcombt_should_busy_poll(1, QcomBtNow100ns(), activeUntil100ns, fastUntil100ns)) {
-                    LARGE_INTEGER zeroTo;
-                    zeroTo.QuadPart = 0;   /* poll-only, never blocks */
-                    for (uint32_t s = 0; s < QCOMBT_BUSY_POLL_MAX_SLICES; ++s) {
-                        if (ext->Stopping) break;
-                        if ((Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
-                            gotData = TRUE;
-                            __atomic_fetch_add(&ext->BusyPollHitCount, 1U, __ATOMIC_RELAXED);
-                            break;
+                if (qcombt_should_busy_poll_tuned(1, QcomBtNow100ns(), activeUntil100ns,
+                                                 fastUntil100ns, &tune)) {
+                    uint64_t spinNow = QcomBtNow100ns();
+                    uint32_t allowUs = qcombt_spin_allowance_us(spinNow, &spinWinStart100ns,
+                                                               &spinSpentUs, tune.spin_budget_us);
+                    if (allowUs == 0U) {
+                        __atomic_fetch_add(&ext->SpinThrottleCount, 1U, __ATOMIC_RELAXED);
+                    } else {
+                        uint32_t slices = allowUs / QCOMBT_BUSY_POLL_SLICE_US;
+                        if (slices == 0U) slices = 1U;
+                        uint32_t usedUs = 0U;
+                        LARGE_INTEGER zeroTo;
+                        zeroTo.QuadPart = 0;   /* poll-only, never blocks */
+                        for (uint32_t s = 0; s < slices; ++s) {
+                            if (ext->Stopping) break;
+                            if ((Rd32(se, SE_GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0U) {
+                                gotData = TRUE;
+                                __atomic_fetch_add(&ext->BusyPollHitCount, 1U, __ATOMIC_RELAXED);
+                                break;
+                            }
+                            /* Event already signalled (IRQ/DPC or stop)? Stop spinning. */
+                            if (KeWaitForSingleObject(&ext->RxEvent, Executive, KernelMode, FALSE, &zeroTo) == STATUS_SUCCESS) {
+                                break;
+                            }
+                            KeStallExecutionProcessor(QCOMBT_BUSY_POLL_SLICE_US);
+                            usedUs += QCOMBT_BUSY_POLL_SLICE_US;
                         }
-                        /* Event already signalled (IRQ/DPC or stop)? Stop spinning. */
-                        if (KeWaitForSingleObject(&ext->RxEvent, Executive, KernelMode, FALSE, &zeroTo) == STATUS_SUCCESS) {
-                            break;
+                        qcombt_spin_charge_us(&spinSpentUs, usedUs, tune.spin_budget_us);
+                        if (usedUs != 0U) {
+                            ULONG prev = __atomic_load_n(&ext->SpinTotalUs, __ATOMIC_RELAXED);
+                            if (prev < 0xF0000000U) {
+                                __atomic_fetch_add(&ext->SpinTotalUs, usedUs, __ATOMIC_RELAXED);
+                            }
                         }
-                        KeStallExecutionProcessor(QCOMBT_BUSY_POLL_SLICE_US);
                     }
                 }
                 if (gotData) {
@@ -2366,7 +2478,12 @@ static VOID QcomBtRxThread(PVOID ctx) {
             if (clr != 0U) Wr32(se, SE_GENI_S_IRQ_CLEAR, clr);
         }
         lastByte100ns = QcomBtNow100ns();
-        activeUntil100ns = lastByte100ns + QCOMBT_ACTIVE_WINDOW_100NS;
+        /* Active window is 64 ms by default (was 2000 ms). A BLE HID report every
+         * 7.5-15 ms renewed the old 2 s window ~267x before it could expire, so the
+         * "active" guard never ended while a mouse was merely connected. 0 disables it. */
+        activeUntil100ns = (tune.active_window_ms == 0U)
+                         ? 0ULL
+                         : lastByte100ns + (uint64_t)tune.active_window_ms * 10000ULL;
 
         if (ext->IrqObj && !ext->Stopping) {
             Wr32(se, SE_GENI_S_IRQ_EN, S_RX_IRQ_ENABLE_MASK);
@@ -2742,6 +2859,12 @@ static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
             ext->DisplayOff = 0;
             ext->PendingWakeAck = 0;
             ext->ResetRxParser = 0;
+            /* Re-read tuning on every START so a registry change takes effect after a
+             * disable/enable cycle without reinstalling the driver. */
+            QcomBtLoadTuning(ext);
+            __atomic_store_n(&ext->SpinThrottleCount, 0U, __ATOMIC_RELAXED);
+            __atomic_store_n(&ext->SpinTotalUs, 0U, __ATOMIC_RELAXED);
+            __atomic_store_n(&ext->BusyPollHitCount, 0U, __ATOMIC_RELAXED);
             ext->RxState = RX_STATE_IDLE;
             ext->RxGot = 0U;
             ext->RxNeed = 0U;
@@ -2768,7 +2891,7 @@ static NTSTATUS QcomBtPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                     }
                     LogLock();
                     LogStr("  UART14 IRQ connect st="); LogHex32((uint32_t)ist);
-                    LogStr(ext->IrqObj ? " (IRQ-driven TX+RX, staged FIFO, 2/16ms active recovery, RT workers)\r\n" : " (poll fallback)\r\n");
+                    LogStr(ext->IrqObj ? " (IRQ-driven TX+RX, staged FIFO, evidence-gated spin, RT workers)\r\n" : " (poll fallback)\r\n");
                     FlushLogFile();
                     LogUnlock();
                 }
@@ -2899,6 +3022,9 @@ static NTSTATUS QcomBtAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
     KeInitializeDpc(&ext->TxDpc, QcomBtTxDpc, ext);
     KeInitializeDpc(&ext->RxDpc, QcomBtRxDpc, ext);
 
+    /* Read the user's RX policy tuning once, before any worker thread starts. */
+    QcomBtLoadTuning(ext);
+
     ext->LowerDevice = IoAttachDeviceToDeviceStack(fiDo, pdo);
     if (!ext->LowerDevice) {
         IoDeleteDevice(fiDo);
@@ -2935,7 +3061,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     }
     KeInitializeEvent(&g_LogMutex, SynchronizationEvent, TRUE);
     LogLock();
-    LogStr("=== QcomBt7850.sys v2.1.9.0 (ARM64 WDM BTHX LowerFilter, Staged-FIFO IRQ TX+RX, Hi-Res RX Watchdog) DriverEntry ===\r\n");
+    LogStr("=== QcomBt7850.sys v2.1.10.0 (ARM64 WDM BTHX LowerFilter, Staged-FIFO IRQ TX+RX, Evidence-Gated RX Watchdog) DriverEntry ===\r\n");
     FlushLogFile();
     LogUnlock();
 

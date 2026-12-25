@@ -19,23 +19,81 @@ extern "C" {
 #define QCOMBT_S_RX_IRQ_ENABLE_MASK    0x0F00003FU
 
 #define QCOMBT_RECOVERY_WINDOW_100NS   640000ULL   /* 64 ms */
-#define QCOMBT_ACTIVE_WINDOW_100NS     20000000ULL /* 2000 ms (keeps BLE HID mice responsive across brief pauses) */
+#define QCOMBT_ACTIVE_WINDOW_100NS     640000ULL   /* 64 ms (v2.1.10.0: was 2000 ms, see CPU note below) */
 #define QCOMBT_H4_RESYNC_IDLE_100NS    10000000ULL /* 1000 ms */
 
-/* Time-limited RX watchdog policy (eliminates permanent sticky 100 ms degradation):
+/* ---- CPU cost regression fixed in v2.1.10.0 ----
+ *
+ * v2.1.9.0 removed the BLE mouse stutter but burned ~50% of one core whenever any
+ * BLE HID mouse stayed connected (measured 45.6-56.9%, ~130 wakeups/s, System PID 4).
+ * Two compounding causes, both arithmetic consequences of the old constants:
+ *
+ *  1. The active window was 2000 ms and was renewed by EVERY received byte. A BLE
+ *     HID link delivers a report every 7.5-15 ms, i.e. the window was renewed ~267x
+ *     before it could ever expire, so "active" effectively meant "link exists".
+ *     The RX thread therefore never left the tight loop, even with the mouse idle.
+ *  2. Inside that window the guard spun 40 x 50 us = 2 ms per pass and then waited
+ *     2 ms: a 4 ms cycle at ~130 Hz = ~52% of one core, matching the measurement.
+ *
+ * Fix: the active window is back to 64 ms, so it only covers real traffic and expires
+ * ~64 ms after the last byte. An idle mouse falls back to the normal IRQ-driven
+ * 1000 ms / 30000 ms waits (~1 wakeup/s). Latency is preserved because a mouse that
+ * is actually moving keeps renewing the window with its own reports.
+ *
+ * Time-limited RX watchdog policy (eliminates permanent sticky 100 ms degradation):
  * - Disconnected IRQ: 2 ms tight polling fallback.
  * - Missed-IRQ fast recovery window (64 ms after fallback caught unread FIFO bytes): 2 ms,
  *   automatically restoring normal IRQ-driven waits once the window expires.
- * - Active traffic window (2000 ms after last received byte): 2 ms tight safety guard.
- *   Was 16 ms, which the default 15.625 ms kernel tick rounded up to 31.25 ms and
- *   therefore cost a whole extra BLE HID report period on every late RX IRQ.
- *   repro2 measured the same 31.25 ms ceiling again on v2.1.7.0 with the mouse
- *   running at ~133 Hz (7.5 ms period), so the guard must stay well under 7.5 ms,
- *   not just under 15.7 ms. 2 ms matches the missed-IRQ fast-recovery wait and is
- *   only meaningful together with qcombt_wait_needs_hires() raising the resolution.
+ * - Active traffic window (64 ms after last received byte): 4 ms safety guard.
+ *   16 ms was wrong because the default 15.625 ms tick rounded it up to 31.25 ms;
+ *   4 ms with the 0.5 ms resolution held is honoured exactly and stays under the
+ *   fastest observed 7.5 ms BLE HID report period. It is a *timeout fallback* only:
+ *   the IRQ still delivers data immediately, so this costs no latency when healthy.
  * - Initial pre-first-IRQ window: 500 ms.
  * - Screen-off idle: 30000 ms (0.03 Hz).
  * - Screen-on idle: 1000 ms (strictly < Windows 2-4s HCI command timeout). */
+#define QCOMBT_ACTIVE_GUARD_MS         4U
+
+/* Runtime-tunable policy (registry: HKR\Parameters). Host-testable, no WDM types. */
+typedef struct _QCOMBT_RX_TUNING {
+    uint32_t active_window_ms;   /* 0 disables the active-window guard entirely */
+    uint32_t guard_ms;           /* active-window timeout fallback */
+    uint32_t hires_enable;       /* 0 = never raise the system timer resolution */
+    uint32_t busy_poll_enable;   /* 0 = never busy-poll (pure IRQ + timeout) */
+    uint32_t spin_budget_us;     /* max busy-poll microseconds per 100 ms window */
+} QCOMBT_RX_TUNING;
+
+#define QCOMBT_SPIN_WINDOW_100NS       1000000ULL /* 100 ms accounting window */
+#define QCOMBT_SPIN_BUDGET_US_DEFAULT  2000U      /* <= 2% of one core, hard ceiling */
+#define QCOMBT_SPIN_BUDGET_US_MAX      20000U     /* user override ceiling: 20% */
+#define QCOMBT_ACTIVE_WINDOW_MS_MAX    2000U
+#define QCOMBT_GUARD_MS_MAX            16U
+
+static inline void qcombt_tuning_defaults(QCOMBT_RX_TUNING *t)
+{
+    t->active_window_ms = (uint32_t)(QCOMBT_ACTIVE_WINDOW_100NS / 10000ULL);
+    t->guard_ms         = QCOMBT_ACTIVE_GUARD_MS;
+    t->hires_enable     = 1U;
+    t->busy_poll_enable = 1U;
+    t->spin_budget_us   = QCOMBT_SPIN_BUDGET_US_DEFAULT;
+}
+
+/* Clamp untrusted registry input. Booleans normalise to 0/1; 0 is a valid "off". */
+static inline void qcombt_tuning_clamp(QCOMBT_RX_TUNING *t)
+{
+    if (t->active_window_ms > QCOMBT_ACTIVE_WINDOW_MS_MAX) {
+        t->active_window_ms = QCOMBT_ACTIVE_WINDOW_MS_MAX;
+    }
+    if (t->guard_ms == 0U || t->guard_ms > QCOMBT_GUARD_MS_MAX) {
+        t->guard_ms = QCOMBT_ACTIVE_GUARD_MS;
+    }
+    t->hires_enable     = t->hires_enable     ? 1U : 0U;
+    t->busy_poll_enable = t->busy_poll_enable ? 1U : 0U;
+    if (t->spin_budget_us > QCOMBT_SPIN_BUDGET_US_MAX) {
+        t->spin_budget_us = QCOMBT_SPIN_BUDGET_US_MAX;
+    }
+}
+
 static inline uint32_t qcombt_rx_wait_timeout_ms(
     int irq_connected,
     int seen_irq,
@@ -51,7 +109,7 @@ static inline uint32_t qcombt_rx_wait_timeout_ms(
         return 2U;
     }
     if (now_100ns < active_until_100ns) {
-        return 2U;
+        return QCOMBT_ACTIVE_GUARD_MS;
     }
     if (!seen_irq) {
         return 500U;
@@ -60,6 +118,25 @@ static inline uint32_t qcombt_rx_wait_timeout_ms(
         return 30000U;
     }
     return 1000U;
+}
+
+/* Same policy with user tuning applied. active_until is computed by the caller from
+ * tuning.active_window_ms, so a 0 window simply never matches and the guard is off. */
+static inline uint32_t qcombt_rx_wait_timeout_ms_tuned(
+    int irq_connected,
+    int seen_irq,
+    int display_off,
+    uint64_t now_100ns,
+    uint64_t active_until_100ns,
+    uint64_t fast_until_100ns,
+    const QCOMBT_RX_TUNING *t)
+{
+    uint32_t ms = qcombt_rx_wait_timeout_ms(irq_connected, seen_irq, display_off,
+                                          now_100ns, active_until_100ns, fast_until_100ns);
+    if (irq_connected && now_100ns >= fast_until_100ns && now_100ns < active_until_100ns) {
+        ms = t->guard_ms;
+    }
+    return ms;
 }
 
 static inline int qcombt_should_resync_h4(
@@ -98,6 +175,59 @@ static inline int qcombt_wait_needs_hires(uint32_t wait_ms)
     return (wait_ms != 0U && wait_ms <= QCOMBT_SHORT_WAIT_MAX_MS) ? 1 : 0;
 }
 
+/* ---- Hi-res hold hysteresis (v2.1.10.0) ----
+ *
+ * The CPU report showed [TIMER] hires ON / OFF appearing in repeated PAIRS. Each
+ * transition also flushed the whole 64 KB log file synchronously from the RX thread,
+ * so a mouse alternating between "moving" and "brief pause" caused a storm of
+ * ExSetTimerResolution calls plus synchronous disk I/O on the hot path.
+ *
+ * Hysteresis: acquire immediately when a short wait needs it (latency first), but
+ * release only after the need has been absent for QCOMBT_HIRES_LINGER_100NS. This
+ * collapses the ON/OFF thrash into a single hold across a burst of reports, and an
+ * idle link still releases the resolution promptly.
+ */
+#define QCOMBT_HIRES_LINGER_100NS      2500000ULL /* 250 ms */
+
+/* Decide the desired hold state.
+ *   held        : current state (0/1)
+ *   needs       : qcombt_wait_needs_hires(wait_ms)
+ *   now         : current time
+ *   idle_since  : time the need last went away (only meaningful when needs == 0)
+ * Returns 1 to hold, 0 to release. *idle_since is updated when the need drops. */
+static inline int qcombt_hires_hold_decision(int held,
+                                             int needs,
+                                             uint64_t now_100ns,
+                                             uint64_t *idle_since_100ns)
+{
+    if (needs) {
+        *idle_since_100ns = 0ULL;
+        return 1;
+    }
+    if (!held) {
+        return 0;
+    }
+    if (*idle_since_100ns == 0ULL || now_100ns < *idle_since_100ns) {
+        *idle_since_100ns = now_100ns;
+        return 1;   /* start the linger period */
+    }
+    return (now_100ns - *idle_since_100ns < QCOMBT_HIRES_LINGER_100NS) ? 1 : 0;
+}
+
+/* Tuning-aware wrapper: hires_enable=0 must never hold a raised resolution. */
+static inline int qcombt_hires_hold_decision_tuned(int held,
+                                                   int needs,
+                                                   uint64_t now_100ns,
+                                                   uint64_t *idle_since_100ns,
+                                                   const QCOMBT_RX_TUNING *t)
+{
+    if (!t->hires_enable) {
+        *idle_since_100ns = 0ULL;
+        return 0;
+    }
+    return qcombt_hires_hold_decision(held, needs, now_100ns, idle_since_100ns);
+}
+
 /* Effective wake-up latency of a relative wait under a given tick, in 100 ns units.
  * Used by tests/diagnostics to show why 16 ms became ~31 ms at the default tick. */
 static inline uint64_t qcombt_effective_wait_100ns(uint32_t wait_ms, uint64_t tick_100ns)
@@ -113,43 +243,101 @@ static inline uint64_t qcombt_effective_wait_100ns(uint32_t wait_ms, uint64_t ti
     return ticks * tick_100ns;
 }
 
-/* ---- Timer-independent busy-poll guard (v2.1.9.0) ----
+/* ---- Evidence-gated busy-poll guard (v2.1.10.0) ----
  *
- * repro2 was captured with v2.1.8.0 ALREADY INSTALLED and still showed a 31.25 ms
- * ceiling (= exactly 2 default ticks) on sustained-motion WM_INPUT gaps. So raising
- * the timer resolution alone is not sufficient: ExSetTimerResolution may be clamped
- * by the platform, and a pre-empted RT thread can still overshoot a tick boundary.
+ * v2.1.9.0 spun whenever the *active* window was open. Because a connected BLE HID
+ * mouse renews that window every 7.5-15 ms, the spin ran forever: 2 ms of
+ * KeStallExecutionProcessor per pass at ~130 Hz = ~26% of a core from spinning alone,
+ * ~52% including the 2 ms wait. That is the CPU regression this version fixes.
  *
- * Therefore, while traffic is active, do not rely on the wait timeout at all for
- * latency: spin-poll the RX FIFO in small microsecond slices. KeStallExecutionProcessor
- * is a busy wait and is NOT quantised to the kernel timer tick, so the recovery latency
- * becomes the poll slice instead of a whole tick.
+ * The spin is now EVIDENCE-GATED: it only runs inside the fast-recovery window, which
+ * is entered ONLY when a timeout actually found unread bytes in the RX FIFO, i.e. when
+ * the hardware has proven that IRQ delivery is unreliable right now. Healthy IRQ
+ * delivery (the normal case, and the case in the CPU report: st=0x00000000) never
+ * spins at all. Latency is still protected there by the hires-guarded short timeout.
  *
- * Bounded on purpose: only inside the active window, only in short slices, and the
- * caller yields between slices so this never becomes a CPU hog.
+ * Two independent bounds keep the worst case cheap even during a real IRQ-loss storm:
+ *   - per pass: QCOMBT_BUSY_POLL_MAX_SLICES x QCOMBT_BUSY_POLL_SLICE_US = 500 us
+ *   - per 100 ms: spin_budget_us (default 2000 us) = at most 2% of one core
  */
 #define QCOMBT_BUSY_POLL_SLICE_US      50U     /* 50 us per KeStallExecutionProcessor slice */
-#define QCOMBT_BUSY_POLL_MAX_SLICES    40U     /* <= 2 ms of busy polling per pass */
+#define QCOMBT_BUSY_POLL_MAX_SLICES    10U     /* <= 500 us of busy polling per pass */
 
-/* 1 when the caller should busy-poll the FIFO instead of trusting a timed wait. */
+/* 1 when the caller should busy-poll the FIFO instead of trusting a timed wait.
+ * active_until is deliberately NOT consulted: mere traffic is not evidence of a
+ * missed IRQ, and treating it as such is exactly the v2.1.9.0 CPU regression. */
 static inline int qcombt_should_busy_poll(int irq_connected,
                                           uint64_t now_100ns,
                                           uint64_t active_until_100ns,
                                           uint64_t fast_until_100ns)
 {
+    (void)active_until_100ns;
     if (!irq_connected) {
         return 0;   /* no IRQ: existing 2 ms polling path already handles it */
     }
-    if (now_100ns < fast_until_100ns) {
-        return 1;   /* recovering from a missed IRQ: latency matters most */
-    }
-    return (now_100ns < active_until_100ns) ? 1 : 0;
+    return (now_100ns < fast_until_100ns) ? 1 : 0;
 }
 
-/* Total busy-poll budget per pass, in microseconds (bounded, for tests/diagnostics). */
+/* Tuning-aware gate: busy_poll_enable=0 turns the spin off completely. */
+static inline int qcombt_should_busy_poll_tuned(int irq_connected,
+                                                uint64_t now_100ns,
+                                                uint64_t active_until_100ns,
+                                                uint64_t fast_until_100ns,
+                                                const QCOMBT_RX_TUNING *t)
+{
+    if (!t->busy_poll_enable) {
+        return 0;
+    }
+    return qcombt_should_busy_poll(irq_connected, now_100ns, active_until_100ns, fast_until_100ns);
+}
+
+/* Per-pass busy-poll budget in microseconds (bounded, for tests/diagnostics). */
 static inline uint32_t qcombt_busy_poll_budget_us(void)
 {
     return QCOMBT_BUSY_POLL_SLICE_US * QCOMBT_BUSY_POLL_MAX_SLICES;
+}
+
+/* Sliding-window spin accounting. *win_start is the start of the current 100 ms
+ * accounting window, *spent_us the microseconds already spun inside it. Returns the
+ * number of microseconds this pass may still spin (0 = must not spin). */
+static inline uint32_t qcombt_spin_allowance_us(uint64_t now_100ns,
+                                                uint64_t *win_start_100ns,
+                                                uint32_t *spent_us,
+                                                uint32_t budget_us)
+{
+    if (budget_us == 0U) {
+        return 0U;
+    }
+    if (now_100ns < *win_start_100ns) {          /* counter went backwards: restart */
+        *win_start_100ns = now_100ns;
+        *spent_us = 0U;
+    } else if (now_100ns - *win_start_100ns >= QCOMBT_SPIN_WINDOW_100NS) {
+        *win_start_100ns = now_100ns;
+        *spent_us = 0U;
+    }
+    if (*spent_us >= budget_us) {
+        return 0U;
+    }
+    uint32_t left = budget_us - *spent_us;
+    uint32_t per_pass = qcombt_busy_poll_budget_us();
+    return (left < per_pass) ? left : per_pass;
+}
+
+/* Charge consumed spin time. Saturates at the budget so it can never wrap. */
+static inline void qcombt_spin_charge_us(uint32_t *spent_us, uint32_t used_us, uint32_t budget_us)
+{
+    if (used_us >= budget_us || *spent_us >= budget_us - used_us) {
+        *spent_us = budget_us;
+    } else {
+        *spent_us += used_us;
+    }
+}
+
+/* Worst-case sustained spin duty in percent of one core, for diagnostics/tests. */
+static inline uint32_t qcombt_spin_duty_percent(uint32_t budget_us)
+{
+    /* window is 100 ms = 100000 us */
+    return (budget_us * 100U) / 100000U;
 }
 
 static inline uint32_t qcombt_tx_watermark_words(uint32_t tx_depth)
